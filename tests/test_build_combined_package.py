@@ -35,6 +35,15 @@ def make_controller(version="V2.3.4", payload=b"Artisan controller payload"):
     return bytes(header) + payload
 
 
+def make_apk():
+    import zipfile
+    buffer = io.BytesIO()
+    with zipfile.ZipFile(buffer, "w") as archive:
+        archive.writestr("AndroidManifest.xml", b"manifest")
+        archive.writestr("classes.dex", b"dex\n035\0")
+    return buffer.getvalue()
+
+
 class CombinedPackageTest(unittest.TestCase):
     def setUp(self):
         self.temporary_directory = tempfile.TemporaryDirectory()
@@ -43,7 +52,7 @@ class CombinedPackageTest(unittest.TestCase):
         self.screen = self.root / "screen.apk"
         self.output = self.root / "combined.bin"
         self.controller_bytes = make_controller()
-        self.screen_bytes = b"PK\x03\x04" + bytes(reversed(range(64)))
+        self.screen_bytes = make_apk()
         self.controller.write_bytes(self.controller_bytes)
         self.screen.write_bytes(self.screen_bytes)
 
@@ -108,6 +117,31 @@ class CombinedPackageTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "date must have the form"):
             package_version("V2.8.1", "2026-08-17")
 
+    def test_rejects_zip_that_is_not_an_apk(self):
+        import zipfile
+        buffer = io.BytesIO()
+        with zipfile.ZipFile(buffer, "w") as archive:
+            archive.writestr("readme.txt", b"hello")
+        self.screen.write_bytes(buffer.getvalue())
+        with self.assertRaisesRegex(ValueError, "not an Android APK"):
+            build(self.controller, self.screen, self.output, "SM3_V2.8.1_20260817")
+
+    def test_verify_rejects_duplicate_payload_type(self):
+        build(self.controller, self.screen, self.output, "SM3_V2.8.1_20260817")
+        package = bytearray(self.output.read_bytes())
+        # Relabel the screen entry as a second controller entry.
+        struct.pack_into(">b", package, BASE_HEADER_SIZE + ENTRY_SIZE, TYPE_MAIN_CONTROLLER)
+        self.output.write_bytes(bytes(package))
+        with self.assertRaisesRegex(ValueError, "more than once"):
+            with contextlib.redirect_stdout(io.StringIO()):
+                verify(self.output, self.controller, self.screen)
+
+    def test_verify_rejects_trailing_bytes(self):
+        build(self.controller, self.screen, self.output, "SM3_V2.8.1_20260817")
+        self.output.write_bytes(self.output.read_bytes() + b"junk")
+        with self.assertRaisesRegex(ValueError, "trailing bytes"):
+            with contextlib.redirect_stdout(io.StringIO()):
+                verify(self.output, self.controller, self.screen)
 
 if __name__ == "__main__":
     unittest.main()
