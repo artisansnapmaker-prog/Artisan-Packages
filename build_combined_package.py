@@ -5,8 +5,10 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import io
 import re
 import struct
+import zipfile
 from datetime import datetime
 from pathlib import Path
 
@@ -89,6 +91,22 @@ def encode_version(version: str) -> bytes:
     return encoded.ljust(32, b"\0")
 
 
+def validate_apk(screen: bytes, screen_path: Path) -> None:
+    """Reject anything that is not a complete Android APK before it is flashed as a system app."""
+    if not screen.startswith(b"PK\x03\x04"):
+        raise ValueError(f"not an APK/ZIP payload: {screen_path}")
+    try:
+        with zipfile.ZipFile(io.BytesIO(screen)) as archive:
+            names = set(archive.namelist())
+            corrupt = archive.testzip()
+    except zipfile.BadZipFile as error:
+        raise ValueError(f"screen payload is not a readable ZIP: {screen_path}") from error
+    if corrupt is not None:
+        raise ValueError(f"screen payload has a corrupt entry {corrupt!r}: {screen_path}")
+    if "AndroidManifest.xml" not in names or "classes.dex" not in names:
+        raise ValueError(f"screen payload is not an Android APK: {screen_path}")
+
+
 def build(controller_path: Path, screen_path: Path, output_path: Path, version: str) -> None:
     controller = controller_path.read_bytes()
     screen = screen_path.read_bytes()
@@ -97,8 +115,7 @@ def build(controller_path: Path, screen_path: Path, output_path: Path, version: 
         controller_version(controller)
     except ValueError as error:
         raise ValueError(f"invalid controller image {controller_path}: {error}") from error
-    if not screen.startswith(b"PK\x03\x04"):
-        raise ValueError(f"not an APK/ZIP payload: {screen_path}")
+    validate_apk(screen, screen_path)
 
     entries = (
         (TYPE_MAIN_CONTROLLER, controller),
@@ -142,14 +159,26 @@ def verify(output_path: Path, controller_path: Path, screen_path: Path) -> None:
         raise ValueError(f"expected {len(expected)} payloads, found {count}")
 
     cursor = BASE_HEADER_SIZE
+    next_offset = header_size
+    seen = set()
     for _ in range(count):
         payload_type, offset, size = struct.unpack_from(">bii", package, cursor)
         cursor += ENTRY_SIZE
         if payload_type not in expected:
             raise ValueError(f"unexpected payload type {payload_type}")
+        if payload_type in seen:
+            # Without this check two entries of the same type pass verification and the
+            # other payload is silently missing from the package.
+            raise ValueError(f"payload type {payload_type} appears more than once")
+        seen.add(payload_type)
+        if offset != next_offset or size <= 0:
+            raise ValueError(f"payload type {payload_type} is not laid out contiguously")
+        next_offset = offset + size
         actual_payload = package[offset : offset + size]
         if actual_payload != expected[payload_type]:
             raise ValueError(f"payload type {payload_type} does not match its input file")
+    if next_offset != len(package):
+        raise ValueError(f"package has {len(package) - next_offset} unexpected trailing bytes")
 
     print(f"Package: {output_path}")
     print(f"Version: {version}")
